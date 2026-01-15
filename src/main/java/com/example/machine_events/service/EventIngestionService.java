@@ -1,5 +1,6 @@
 package com.example.machine_events.service;
 import java.time.Clock;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -99,20 +100,23 @@ public class EventIngestionService {
         log.info("Processing batch of {} events", request.getEvents().size());
         
         BatchEventResponse response = new BatchEventResponse();
-        Instant receivedTime = Instant.now(clock);
-        
+        Instant now = Instant.now(clock);
+        Instant receivedTime=now;
+
         // Step 1: Validate all events and separate valid from invalid
         List<MachineEventRequest> validRequests = new ArrayList<>();
         
         for (MachineEventRequest eventRequest : request.getEvents()) {
             ValidationResult validationResult = validationService.validate(eventRequest);
-            
-            if (validationResult.isInvalid()) {
-                response.addRejection(eventRequest.getEventId(), validationResult.getReason());
-                log.debug("Event {} rejected: {}", eventRequest.getEventId(), validationResult.getReason());
-            } else {
-                validRequests.add(eventRequest);
-            }
+
+
+        if (validationResult.isInvalid()) {
+            response.addRejection(eventRequest.getEventId(), validationResult.getReason());
+            log.debug("Event {} rejected: {}", eventRequest.getEventId(), validationResult.getReason());
+        } else {
+            validRequests.add(eventRequest);
+        }
+
         }
         
         if (validRequests.isEmpty()) {

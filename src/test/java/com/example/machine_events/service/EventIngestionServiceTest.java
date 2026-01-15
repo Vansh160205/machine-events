@@ -34,6 +34,9 @@ import static org.assertj.core.api.Assertions.assertThat;
  * WHY @DirtiesContext?
  * - Each test class gets fresh context
  * - Prevents test pollution from database state
+ * 
+ * IMPORTANT: We use a FIXED_CLOCK for all tests to ensure predictable behavior.
+ * Both ValidationService and IngestionService use the same clock.
  */
 @SpringBootTest
 @DirtiesContext(classMode = DirtiesContext.ClassMode.AFTER_EACH_TEST_METHOD)
@@ -42,18 +45,18 @@ class EventIngestionServiceTest {
     @Autowired
     private MachineEventRepository repository;
     
-    @Autowired
-    private EventValidationService validationService;
-    
-    // Fixed time for testing
+    // Fixed time for testing - all services will use this
     private static final Instant FIXED_NOW = Instant.parse("2026-01-15T10:00:00Z");
     private static final Clock FIXED_CLOCK = Clock.fixed(FIXED_NOW, ZoneOffset.UTC);
     
+    // We create our own services with controlled clocks
+    private EventValidationService validationService;
     private EventIngestionService ingestionService;
     
     @BeforeEach
     void setUp() {
-        // Use fixed clock for predictable receivedTime
+        // Create services with our fixed clock for predictable testing
+        validationService = new EventValidationService(FIXED_CLOCK);
         ingestionService = new EventIngestionService(repository, validationService, FIXED_CLOCK);
         repository.deleteAll();
     }
@@ -150,26 +153,36 @@ class EventIngestionServiceTest {
         @Test
         @DisplayName("Different payload with newer receivedTime triggers update")
         void processBatch_differentPayloadNewerTime_isUpdated() {
-            // Given: an event in database with older receivedTime
+            // Given: an event in database with OLDER receivedTime
+            // We directly save to database to control the receivedTime
             Instant oldReceivedTime = FIXED_NOW.minus(Duration.ofHours(1));
-            Clock oldClock = Clock.fixed(oldReceivedTime, ZoneOffset.UTC);
-            EventIngestionService oldService = new EventIngestionService(
-                    repository, validationService, oldClock);
+            Instant eventTime = FIXED_NOW.minus(Duration.ofMinutes(5));
             
-            MachineEventRequest original = createValidRequest("E-001");
-            original.setDefectCount(5);
-            oldService.processBatch(new BatchEventRequest(List.of(original)));
+            MachineEvent existingEvent = new MachineEvent(
+                    "E-001",
+                    eventTime,
+                    oldReceivedTime,  // Older receivedTime
+                    "M-001",
+                    "Line-A",
+                    "F01",
+                    5000L,
+                    5  // Original defect count
+            );
+            repository.save(existingEvent);
             
             // Verify initial state
+            assertThat(repository.findByEventId("E-001")).isPresent();
             assertThat(repository.findByEventId("E-001").get().getDefectCount()).isEqualTo(5);
             
-            // When: sending different payload with newer receivedTime
+            // When: sending different payload with NEWER receivedTime (FIXED_NOW)
+            // The ingestionService uses FIXED_CLOCK, so receivedTime will be FIXED_NOW
             MachineEventRequest updated = createValidRequest("E-001");
             updated.setDefectCount(10); // Different payload
+            
             BatchEventResponse response = ingestionService.processBatch(
                     new BatchEventRequest(List.of(updated)));
             
-            // Then: it's updated
+            // Then: it's updated (FIXED_NOW > oldReceivedTime)
             assertThat(response.getAccepted()).isEqualTo(0);
             assertThat(response.getDeduped()).isEqualTo(0);
             assertThat(response.getUpdated()).isEqualTo(1);
@@ -183,23 +196,46 @@ class EventIngestionServiceTest {
         @Test
         @DisplayName("Different payload with older receivedTime is ignored")
         void processBatch_differentPayloadOlderTime_isIgnored() {
-            // Given: an event in database with newer receivedTime
-            MachineEventRequest original = createValidRequest("E-001");
-            original.setDefectCount(5);
-            ingestionService.processBatch(new BatchEventRequest(List.of(original)));
+            // Given: an event in database with NEWER receivedTime (FIXED_NOW)
+            Instant eventTime = FIXED_NOW.minus(Duration.ofMinutes(5));
             
-            // When: sending different payload with older receivedTime
+            MachineEvent existingEvent = new MachineEvent(
+                    "E-001",
+                    eventTime,
+                    FIXED_NOW,  // Newer receivedTime
+                    "M-001",
+                    "Line-A",
+                    "F01",
+                    5000L,
+                    5  // Original defect count
+            );
+            repository.save(existingEvent);
+            
+            // When: sending different payload with OLDER receivedTime
+            // Create services with an older clock
             Instant oldReceivedTime = FIXED_NOW.minus(Duration.ofHours(1));
             Clock oldClock = Clock.fixed(oldReceivedTime, ZoneOffset.UTC);
-            EventIngestionService oldService = new EventIngestionService(
-                    repository, validationService, oldClock);
+            EventValidationService oldValidationService = new EventValidationService(oldClock);
+            EventIngestionService oldIngestionService = new EventIngestionService(
+                    repository, oldValidationService, oldClock);
             
-            MachineEventRequest olderEvent = createValidRequest("E-001");
-            olderEvent.setDefectCount(99); // Different payload
-            BatchEventResponse response = oldService.processBatch(
+            // Create request with eventTime valid for the old clock
+            // (must be within 15 minutes of oldClock's "now")
+            MachineEventRequest olderEvent = new MachineEventRequest(
+                    "E-001",
+                    oldReceivedTime.minus(Duration.ofMinutes(5)), // Valid for old clock
+                    "M-001",
+                    "Line-A",
+                    "F01",
+                    5000L,
+                    99  // Different defect count
+            );
+            
+            BatchEventResponse response = oldIngestionService.processBatch(
                     new BatchEventRequest(List.of(olderEvent)));
             
-            // Then: it's ignored (counted as dedupe)
+            // Then: it's ignored (counted as deduped since we keep existing)
+            // oldReceivedTime < FIXED_NOW, so update is rejected
             assertThat(response.getDeduped()).isEqualTo(1);
             assertThat(response.getUpdated()).isEqualTo(0);
             
@@ -271,7 +307,7 @@ class EventIngestionServiceTest {
         @Test
         @DisplayName("Future eventTime is rejected")
         void processBatch_futureEventTime_isRejected() {
-            // Given: event with time too far in future
+            // Given: event with time too far in future (> 15 minutes from FIXED_NOW)
             MachineEventRequest request = createValidRequest("E-001");
             request.setEventTime(FIXED_NOW.plus(Duration.ofHours(1)));
             BatchEventRequest batch = new BatchEventRequest(List.of(request));
@@ -402,7 +438,7 @@ class EventIngestionServiceTest {
                     eventTime,
                     "M-123",
                     "Line-Alpha",
-                    "factory-Beta",
+                    "Factory-Beta",
                     12345L,
                     42
             );
@@ -418,7 +454,7 @@ class EventIngestionServiceTest {
             assertThat(saved.getReceivedTime()).isEqualTo(FIXED_NOW);
             assertThat(saved.getMachineId()).isEqualTo("M-123");
             assertThat(saved.getLineId()).isEqualTo("Line-Alpha");
-            assertThat(saved.getFactoryId()).isEqualTo("factory-Beta");
+            assertThat(saved.getFactoryId()).isEqualTo("Factory-Beta");
             assertThat(saved.getDurationMs()).isEqualTo(12345L);
             assertThat(saved.getDefectCount()).isEqualTo(42);
         }
@@ -428,10 +464,14 @@ class EventIngestionServiceTest {
     // HELPER METHODS
     // ==========================================
     
+    /**
+     * Creates a valid request for testing.
+     * Uses eventTime that is 5 minutes before FIXED_NOW (valid for our fixed clock).
+     */
     private MachineEventRequest createValidRequest(String eventId) {
         return new MachineEventRequest(
                 eventId,
-                FIXED_NOW.minus(Duration.ofMinutes(5)), // 5 minutes ago
+                FIXED_NOW.minus(Duration.ofMinutes(5)), // 5 minutes before FIXED_NOW
                 "M-001",
                 "Line-A",
                 "F01",
