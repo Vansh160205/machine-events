@@ -1,15 +1,9 @@
 package com.example.machine_events.entity;
 
+import jakarta.persistence.*;
 import java.time.Instant;
+import java.time.temporal.ChronoUnit;
 import java.util.Objects;
-
-import jakarta.persistence.Column;
-import jakarta.persistence.Entity;
-import jakarta.persistence.GeneratedValue;
-import jakarta.persistence.GenerationType;
-import jakarta.persistence.Id;
-import jakarta.persistence.Index;
-import jakarta.persistence.Table;
 
 /**
  * JPA Entity representing a machine event from the factory floor.
@@ -27,7 +21,12 @@ import jakarta.persistence.Table;
  *    - Avoids timezone conversion bugs
  *    - Industry standard for event timestamps
  * 
- * 3. WHY include lineId and factoryId?
+ * 3. WHY truncate timestamps to milliseconds?
+ *    - Database may store with different precision (micro/milliseconds)
+ *    - Ensures consistent comparison for deduplication
+ *    - Millisecond precision is sufficient for event tracking
+ * 
+ * 4. WHY include lineId and factoryId?
  *    - Required for top-defect-lines query aggregation
  *    - In production, could be derived from machine registry
  *    - Here we accept them directly for simplicity
@@ -76,6 +75,7 @@ public class MachineEvent {
     /**
      * When the event actually occurred (from source system).
      * Used for time-range queries in stats API.
+     * Truncated to milliseconds for consistent comparison.
      */
     @Column(nullable = false)
     private Instant eventTime;
@@ -84,6 +84,7 @@ public class MachineEvent {
      * When our backend received and processed the event.
      * Set by backend, NOT from client request.
      * Used to resolve update conflicts (newer wins).
+     * Truncated to milliseconds for consistent comparison.
      */
     @Column(nullable = false)
     private Instant receivedTime;
@@ -135,6 +136,13 @@ public class MachineEvent {
     
     /**
      * Full constructor for creating events.
+     * 
+     * WHY truncate timestamps?
+     * - Databases may store timestamps with varying precision
+     * - H2 might use microseconds, other DBs might use milliseconds
+     * - Truncating ensures consistent comparison for deduplication
+     * - Millisecond precision is more than sufficient for event tracking
+     * 
      * WHY builder pattern not used?
      * - Simpler to explain in interviews
      * - Fewer files to maintain
@@ -144,13 +152,33 @@ public class MachineEvent {
                         String machineId, String lineId, String factoryId,
                         Long durationMs, Integer defectCount) {
         this.eventId = eventId;
-        this.eventTime = eventTime;
-        this.receivedTime = receivedTime;
+        // Truncate to milliseconds for consistent DB storage and comparison
+        this.eventTime = truncateToMillis(eventTime);
+        this.receivedTime = truncateToMillis(receivedTime);
         this.machineId = machineId;
         this.lineId = lineId;
         this.factoryId = factoryId;
         this.durationMs = durationMs;
         this.defectCount = defectCount;
+    }
+    
+    // ==========================================
+    // PRIVATE HELPER METHODS
+    // ==========================================
+    
+    /**
+     * Truncates an Instant to millisecond precision.
+     * 
+     * WHY this helper?
+     * - Centralizes truncation logic
+     * - Handles null safely
+     * - Clear intent in code
+     * 
+     * @param instant the instant to truncate (may be null)
+     * @return truncated instant, or null if input was null
+     */
+    private static Instant truncateToMillis(Instant instant) {
+        return instant != null ? instant.truncatedTo(ChronoUnit.MILLIS) : null;
     }
     
     // ==========================================
@@ -200,6 +228,9 @@ public class MachineEvent {
     /**
      * Checks if payload differs from another event (same eventId).
      * Used to determine if update is needed.
+     * 
+     * NOTE: Timestamps are already truncated to milliseconds in constructor,
+     * so comparison is consistent regardless of original precision.
      */
     public boolean hasSamePayload(MachineEvent other) {
         return Objects.equals(this.eventTime, other.eventTime) &&
@@ -239,7 +270,8 @@ public class MachineEvent {
     }
     
     public void setEventTime(Instant eventTime) {
-        this.eventTime = eventTime;
+        // Truncate on set to maintain consistency
+        this.eventTime = truncateToMillis(eventTime);
     }
     
     public Instant getReceivedTime() {
@@ -247,7 +279,8 @@ public class MachineEvent {
     }
     
     public void setReceivedTime(Instant receivedTime) {
-        this.receivedTime = receivedTime;
+        // Truncate on set to maintain consistency
+        this.receivedTime = truncateToMillis(receivedTime);
     }
     
     public String getMachineId() {
