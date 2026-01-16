@@ -118,7 +118,7 @@ curl "http://localhost:8080/stats?machineId=M-001&start=2026-01-01T00:00:00Z&end
 ### Package Structure
 
 ```
-com.factory.machineevents/
+com.example.machine_events/
 ├── MachineEventsApplication.java    # Entry point
 ├── config/
 │   └── ClockConfig.java             # Clock bean for testability
